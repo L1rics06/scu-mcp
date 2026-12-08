@@ -123,14 +123,19 @@ def submit_login(session, fields, username, password, captcha) -> None:
                                   "j_captcha": captcha, "lang": "zh"})
     check_lock(response.content)
     response.raise_for_status()
-    redirect = urlsplit(urljoin(ENTRY, response.headers.get("Location", "")))
-    if (response.status_code == 302 and redirect.netloc == HOST and redirect.scheme == "http"
-            and (redirect.path == "/student" or redirect.path.startswith("/student/"))):
+    failure = "教务系统未确认登录成功，本次登录已结束。"
+    try:
+        redirect = urlsplit(urljoin(ENTRY, response.headers.get("Location", "")))
+    except ValueError:
+        raise ServiceError(failure) from None
+    errors = parse_qs(redirect.query, keep_blank_values=True).get("errorCode")
+    if (response.status_code == 302 and redirect.hostname == HOST
+            and redirect.scheme in ("http", "https") and errors is None
+            and (redirect.path in ("/index", "/student") or redirect.path.startswith("/student/"))):
         return
-    code = parse_qs(redirect.query).get("errorCode", [None])[0]
     messages = {"badCaptcha": "验证码未通过，本次登录已结束。",
                 "badCredentials": "教务系统拒绝了账号或口令，本次登录已结束。"}
-    raise ServiceError(messages.get(code, "教务系统未确认登录成功，本次登录已结束。"))
+    raise ServiceError(messages.get(errors[0], failure) if errors else failure)
 
 
 @contextmanager
@@ -141,8 +146,18 @@ def login_lock():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise ServiceError("已有一个交互登录正在运行。") from None
+            raise ServiceError("已有教务登录或保活操作正在运行。") from None
         yield
+
+
+def session_cookies(session):
+    return [{"name": cookie.name, "value": cookie.value, "domain": cookie.domain,
+             "path": cookie.path, "expires": cookie.expires, "secure": cookie.secure}
+            for cookie in session.cookies if cookie.domain.lstrip(".") == HOST and not cookie.is_expired()]
+
+
+def save_cookies(cookies):
+    private_write(COOKIES, lambda path: Path(path).write_text(json.dumps(cookies)))
 
 
 def import_cookies(cookies):
@@ -151,21 +166,22 @@ def import_cookies(cookies):
     selected = [cookie for cookie in cookies if cookie["domain"].lstrip(".") == HOST]
     if not selected:
         raise ServiceError("未找到本科教务系统 Cookie。")
-    with authenticated(selected) as session:
+    with login_lock(), authenticated(selected) as session:
         semesters(session)
-    private_write(COOKIES, lambda path: Path(path).write_text(json.dumps(selected)))
+        save_cookies(session_cookies(session))
 
 
 def browser_login():
+    from scu_jwc.server import semesters
+
     with login_lock(), requests.Session() as session:
         session.trust_env = False
         username, password = credentials("scu_jwc", "SCU_JWC")
         fields = read_login_form(session)
         captcha = ask_for_captcha(read_captcha(session))
         submit_login(session, fields, username, password, captcha)
-        import_cookies([{"name": cookie.name, "value": cookie.value, "domain": cookie.domain,
-                         "path": cookie.path, "expires": cookie.expires, "secure": cookie.secure}
-                        for cookie in session.cookies])
+        semesters(session)
+        save_cookies(session_cookies(session))
 
 
 def main():

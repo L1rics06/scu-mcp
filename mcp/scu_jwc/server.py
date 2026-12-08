@@ -16,7 +16,7 @@ from scu_jwc.academic import (
     CAMPUSES, TZ, compare_grades, export_csv, export_ics, number, periods, points,
     resolve_day, summarize, teaching_weeks, LEVELS,
 )
-from scu_jwc.scu_login_interactive import COOKIES, ENTRY, HOST
+from scu_jwc.scu_login_interactive import COOKIES, ENTRY, HOST, login_lock, save_cookies, session_cookies
 from scu_jwc.todos import list_todos, update_todos
 from scu_mcp_common import ServiceError, guarded
 
@@ -110,12 +110,29 @@ def scu_login_status() -> dict[str, object]:
 def scu_keep_alive() -> dict[str, object]:
     """通过教务首页检查并保持已有会话，过期时提示交互式登录。"""
     try:
-        with authenticated() as session:
-            response = request(session, "/", timeout=8)
+        with login_lock(), authenticated() as session:
+            before = session_cookies(session)
+            response = request(session, "/index", timeout=8)
             page = BeautifulSoup(response.content, "html.parser")
-            if not page.select_one('a[href*="logout"]'):
+            title = page.title.get_text(strip=True) if page.title else ""
+            if title != "URP高校教学管理与服务平台（学生）" and not page.select_one('a[href*="logout"]'):
                 raise ServiceError("教务状态探针收到未识别的页面。")
-        return {"authenticated": True}
+            after = session_cookies(session)
+            if after != before:
+                save_cookies(after)
+
+        old_expiries = {(cookie["domain"], cookie["path"]): cookie["expires"]
+                        for cookie in before if cookie["name"] == "JSESSIONID"
+                        and cookie["expires"] is not None}
+        extended = any(
+            cookie["name"] == "JSESSIONID" and cookie["expires"] is not None
+            and cookie["expires"] > old_expiries.get((cookie["domain"], cookie["path"]), cookie["expires"])
+            for cookie in after
+        )
+        result = {"authenticated": True, "cookies_updated": after != before, "cookie_expiry_extended": extended}
+        if not extended:
+            result["message"] = "会话当前有效，平台未返回更晚的 JSESSIONID 到期时间，无法确认续期。"
+        return result
     except LoginRequired as exc:
         return {"authenticated": False, "message": str(exc)}
 
